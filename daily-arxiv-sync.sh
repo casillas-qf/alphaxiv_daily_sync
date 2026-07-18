@@ -50,6 +50,31 @@ log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
 }
 
+git_pull_rebase_or_stop() {
+    local stage="$1"
+
+    cd "$REPO_DIR" || {
+        log "${stage}: 错误，无法进入目标仓库: $REPO_DIR"
+        tg_notify "❌ AlphaXiv $(date +%m.%d) Git流程失败：无法进入目标仓库"
+        exit 1
+    }
+
+    log "${stage}: 执行 git pull --rebase origin main"
+    if git pull --rebase origin main 2>&1 | tee -a "$LOG_FILE"; then
+        log "${stage}: git pull --rebase 成功"
+        return 0
+    fi
+
+    log "${stage}: git pull --rebase 失败，安全停止；不使用 ours/theirs、不 force push、不自动覆盖"
+    git status --short --branch 2>&1 | tee -a "$LOG_FILE"
+    if [ -d "$REPO_DIR/.git/rebase-merge" ] || [ -d "$REPO_DIR/.git/rebase-apply" ]; then
+        log "${stage}: 检测到 rebase 进行中，执行 git rebase --abort 保持本地状态"
+        git rebase --abort 2>&1 | tee -a "$LOG_FILE" || true
+    fi
+    tg_notify "❌ AlphaXiv $(date +%m.%d) Git rebase失败，已安全停止；未覆盖、未force push，请手动检查"
+    exit 1
+}
+
 log "=========================================="
 log "开始每日alphaxiv同步任务"
 log "深度解读执行器: ${DEEP_READ_EXECUTOR}"
@@ -61,11 +86,20 @@ if [ ! -f "$PYTHON_SCRIPT" ]; then
     exit 1
 fi
 
+if [ ! -d "$REPO_DIR" ]; then
+    log "错误: 目标仓库不存在: $REPO_DIR"
+    tg_notify "❌ AlphaXiv $(date +%m.%d) 任务失败：目标仓库不存在"
+    exit 1
+fi
+
 # 检查网络连接
 if ! ping -c 1 -W 5 www.alphaxiv.org &> /dev/null; then
     log "警告: 无法连接到alphaxiv.org"
     log "尝试继续执行..."
 fi
+
+# ==================== 阶段0: 生成前同步远端 ====================
+git_pull_rebase_or_stop "[阶段0/3] 生成前同步"
 
 # ==================== 阶段1: 基础框架抓取 ====================
 log "[阶段1/3] 执行数据获取脚本..."
@@ -155,12 +189,6 @@ case "$DEEP_READ_EXECUTOR" in
     *) EXECUTOR_HINT="$DEEP_READ_EXECUTOR" ;;
 esac
 
-if [ "$DEEP_READ_EXECUTOR" != "none" ] && [ ! -d "$REPO_DIR" ]; then
-    log "错误: 目标仓库不存在: $REPO_DIR"
-    tg_notify "❌ AlphaXiv $(date +%m.%d) 深度解读失败：目标仓库不存在"
-    exit 1
-fi
-
 while [ "$DEEP_READ_EXECUTOR" != "none" ] && [ "$DEEP_READ_COMPLETE" = false ] && [ $ATTEMPT -lt $MAX_RETRIES ]; do
     ATTEMPT=$((ATTEMPT + 1))
     log "[阶段2/3] 第${ATTEMPT}轮深度解读（最多${MAX_RETRIES}轮）..."
@@ -216,8 +244,13 @@ log "[阶段3/3] 推送到远端仓库..."
 STAGE3_START=$(date +%s)
 
 cd "$REPO_DIR"
-git add -A FrontierPaper/alphaXiv解读/
 DATE_STR=$(date +%Y.%m.%d)
+if [ ! -f "$TODAY_FILE" ]; then
+    log "[阶段3/3] 错误: 今日文件不存在，拒绝提交: $TODAY_FILE"
+    tg_notify "❌ AlphaXiv $(date +%m.%d) Git提交失败：今日文件不存在"
+    exit 1
+fi
+git add -- "$TODAY_FILE"
 
 if [ "$DEEP_READ_COMPLETE" = true ]; then
     COMMIT_MSG="自动同步+深度解读: ${DATE_STR} AlphaXiv Top10 论文"
@@ -232,9 +265,14 @@ elif [ "$ENABLE_GIT_PUSH" != "true" ]; then
     log "检测到新变更，但 ENABLE_GIT_PUSH=${ENABLE_GIT_PUSH}，跳过提交推送"
 else
     git commit -m "$COMMIT_MSG" 2>&1 | tee -a "$LOG_FILE"
+    COMMIT_EXIT=${PIPESTATUS[0]}
+    if [ $COMMIT_EXIT -ne 0 ]; then
+        log "Git提交失败(退出码${COMMIT_EXIT})，停止推送"
+        tg_notify "❌ AlphaXiv $(date +%m.%d) Git提交失败，未推送"
+        exit 1
+    fi
 
-    # 推送前先 pull --rebase 避免远端冲突
-    git pull --rebase origin main 2>&1 | tee -a "$LOG_FILE"
+    git_pull_rebase_or_stop "[阶段3/3] push前同步"
 
     git push 2>&1 | tee -a "$LOG_FILE"
     PUSH_EXIT=${PIPESTATUS[0]}
@@ -243,17 +281,9 @@ else
         log "Git推送成功"
         tg_notify "✅ AlphaXiv $(date +%m.%d) 深度解读完成，已推送到GitHub（${ATTEMPT}轮，耗时$((STAGE2_END - STAGE2_START))秒）"
     else
-        log "Git推送失败(退出码${PUSH_EXIT})，尝试第二次 pull --rebase + push..."
-        git pull --rebase origin main 2>&1 | tee -a "$LOG_FILE"
-        git push 2>&1 | tee -a "$LOG_FILE"
-        PUSH_EXIT2=${PIPESTATUS[0]}
-        if [ $PUSH_EXIT2 -eq 0 ]; then
-            log "第二次推送成功"
-            tg_notify "✅ AlphaXiv $(date +%m.%d) 深度解读完成，已推送到GitHub（重试后成功，${ATTEMPT}轮，耗时$((STAGE2_END - STAGE2_START))秒）"
-        else
-            log "Git推送最终失败(退出码${PUSH_EXIT2})，请手动检查"
-            tg_notify "⚠️ AlphaXiv $(date +%m.%d) 深度解读完成但Git推送失败，请手动检查"
-        fi
+        log "Git推送失败(退出码${PUSH_EXIT})，已停止；不重试rebase、不force push"
+        tg_notify "⚠️ AlphaXiv $(date +%m.%d) 深度解读完成但Git推送失败，已安全停止，请手动检查"
+        exit 1
     fi
 fi
 
