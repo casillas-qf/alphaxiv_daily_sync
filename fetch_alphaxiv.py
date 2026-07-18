@@ -418,9 +418,9 @@ def generate_markdown(papers, date_str, yesterday_overlap_count=0):
     # 添加可点击的目录
     for i, paper in enumerate(papers, 1):
         title = paper.get('title', 'Unknown Title')
-        # 创建锚点链接（移除特殊字符）
-        anchor = title.lower().replace(' ', '-').replace(':', '').replace(',', '').replace('(', '').replace(')', '').replace('.', '')
-        content += f"{i}. [{title}](#{anchor})\n"
+        # Obsidian heading links must match the rendered heading text exactly.
+        heading = f"{i}. {title}"
+        content += f"{i}. [[#{heading}|{title}]]\n"
 
     content += "\n---\n\n"
 
